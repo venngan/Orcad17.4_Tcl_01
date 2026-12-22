@@ -3,7 +3,7 @@
 #
 #  mUtil - OrCAD Capture 17.4 schematic utilities
 #
-#  Version   1.01
+#  Version   1.05
 #  Author    LEO
 #  Company   ASROCK
 #
@@ -11,10 +11,14 @@
 #  capAutoLoad that the installer does not know about, this file included, so
 #  keep a copy outside the tools tree and put it back after an upgrade.
 #
+#  Needs Capture 17.2 or newer - the code is written for the Tcl 8.6 those
+#  versions embed.  On OrCAD 16.6 (Tcl 8.4) the version gate below the header
+#  refuses to load and says so in the Command Window instead of dying mid-parse.
+#
 #  The three fields above are also namespace variables - mVersion, mAuthor,
 #  mCompany - so they can be read at run time:
 #
-#      puts [::mUtilMenu::About]        ->  mUtil 1.01 - LEO, ASROCK
+#      puts [::mUtilMenu::About]        ->  mUtil 1.05 - LEO, ASROCK
 #
 #  mVersion is the only one of the three that anything prints on its own: it goes
 #  on the banner line of every report (see VerStr and Banner).  The author and
@@ -30,7 +34,7 @@
 #
 #  Items:
 #     Schematic Compare -> Tk dialog: two .DSN fields + Browse, Execute/Cancel
-#     Schematic Check   -> Tk dialog: one CHECKBOX per check, both ticked by
+#     Schematic Check   -> Tk dialog: one CHECKBOX per check, all ticked by
 #                          default, Start / Close.  Start runs every ticked check
 #                          over whatever PROJECT_MANAGER_VIEW has selected (a
 #                          page, a schematic, the .DSN or the .OPJ); Close does
@@ -50,8 +54,14 @@
 #                              listed under "Nets name may conflict:" and marked
 #                              on the page with a pink line over every one of its
 #                              wires.  The page is NOT renamed '*'.
-#                          1 = ticked, 0 = not.  Both ticked is ONE pass over the
-#                          pages, not two.  The report goes in a read-only text
+#                            SCH_CHECK_ITEM3  2-pin PARTs with both pins on the
+#                              same NET - a resistor / capacitor / bead / jumper
+#                              shorted across itself.  Each one is listed with
+#                              its Part Reference, Value, pins and the net, under
+#                              "2-pin parts with both pins on the same net:".
+#                              Report only - nothing is drawn, no page renamed.
+#                          1 = ticked, 0 = not.  All ticked is ONE pass over the
+#                          pages, not three.  The report goes in a read-only text
 #                          window, not a message box, so it can be selected and
 #                          copied.  See the Schematic Check block.
 #     BOM Footprint Check -> Tk dialog: one .xlsx field + Browse, Execute / Close.
@@ -415,6 +425,30 @@
 #  Location: <install dir>/tools/capture/tclscripts/capAutoLoad
 #/////////////////////////////////////////////////////////////////////////////////
 
+# VERSION GATE - this must stay the FIRST executable code in the file, and it
+# must stay Tcl 8.4-safe (no {*}, no dict, no 8.5+ anything).
+#
+# Everything below is written for the Tcl 8.6 that Capture 17.2+ embeds.  OrCAD
+# 16.6 embeds Tcl 8.4, where sourcing this file used to die mid-parse on the
+# first top-level {*} with an error that named no cause - the menu just never
+# appeared.  Tcl only parses what it executes: proc bodies are compiled at first
+# CALL, not at definition, and source stops dead at a top-level return, never
+# reading the rest of the file.  So one 8.4-clean test up front is enough to
+# keep every 8.6 construct below out of an 8.4 parser's sight.
+#
+# 8.5 is the tested boundary, not 8.6: everything that kills the PARSE ({*},
+# dict as top-level code) is 8.5 syntax, and no Capture ever shipped 8.5 - real
+# installs are 8.4 (16.6) or 8.6 (17.2+), so vsatisfies 8.5 cleanly splits the
+# two without claiming an 8.6-ism like [zlib] that only the BOM checks touch.
+#
+# The message goes through bare puts inside catch: ::mUtilMenu::Out does not
+# exist yet (and never will, on this path), and a Capture whose console cannot
+# take puts should still load the rest of its capAutoLoad scripts in peace.
+if { ![package vsatisfies [package provide Tcl] 8.5] } {
+    catch { puts "mUtil: not loaded - needs the Tcl 8.6 of Capture 17.2 or newer, this Capture has Tcl [info patchlevel] (OrCAD 16.6 ships Tcl 8.4)" }
+    return
+}
+
 package provide mUtilMenu 1.0
 
 namespace eval ::mUtilMenu {
@@ -430,7 +464,7 @@ namespace eval ::mUtilMenu {
     # returns them, diag prints them - and deliberately nowhere else: a dump is
     # for reading schematic data, not for reading a byline, and the column
     # alignment in those dumps is worked out to the character.
-    variable mVersion "1.04"
+    variable mVersion "1.05"
     variable mAuthor  "LEO"
     variable mCompany "ASROCK"
 
@@ -1064,16 +1098,18 @@ namespace eval ::mUtilMenu {
     # cost very different amounts of time to look for.
     #
     # Checkboxes and not radio buttons, because the checks are not alternatives -
-    # a design can have both faults at once and there is no reason to walk it
-    # twice to be told so.  Both start ticked.
+    # a design can have every fault at once and there is no reason to walk it
+    # twice to be told so.  All start ticked.
     #
     #   mChkWin   the toplevel, kept in a variable so a second menu click raises
     #             the dialog that is already open instead of building another one
     variable mChkWin ".mUtilSchCheck"
 
     # {value label globalVar} for every row of that dialog, in the order they are
-    # shown, and the whole of what the dialog knows about the checks - adding a
-    # third one means one entry here and one branch in RunSchematicCheckMode.
+    # shown, and the whole of what the dialog knows about the checks - adding one
+    # means one entry here and one block in CheckOnePage plus its report section
+    # in RunSchematicCheck.  The dialog, ChkItemsNormalize, ChkItemsSelected and
+    # RunSchematicCheckMode all loop over this list and need no change.
     #
     #   grid       NETs not on Grid, cause connection missing.  The near-miss
     #              geometry search - Search_Missing_connection_onGrid, and
@@ -1092,16 +1128,27 @@ namespace eval ::mUtilMenu {
     #              copper the report is talking about.  The page is not renamed
     #              '*' - that is the grid check's flag for "there is geometry to
     #              look at here", and the report already names the pages.
+    #   twopin     2-pin PARTs whose two pins sit on the SAME net - a resistor,
+    #              capacitor, bead or jumper that shorts itself out.  The netlist
+    #              is legal, PCB Editor will route it happily, and the part does
+    #              nothing at all - which is why it has to be caught here.  Found
+    #              by TwoPinSameNet off the parts section of the dump the grid
+    #              check already makes: a placed instance with exactly two pins
+    #              whose pin records carry the same net label.  Report only -
+    #              nothing is drawn and the page is not renamed: the finding IS
+    #              a part reference, and that is already the fastest way to the
+    #              spot (Edit > Find).
     #
     # Element 2 is the name of the checkbox's variable, and it is deliberately a
-    # BARE GLOBAL rather than something under ::mUtilMenu.  These two are meant to
+    # BARE GLOBAL rather than something under ::mUtilMenu.  These are meant to
     # be read and written from the Command Window as SCH_CHECK_ITEM1 /
-    # SCH_CHECK_ITEM2 with no namespace to spell, and the checkbutton is bound
-    # straight to them, so ticking a box IS the assignment - there is no separate
-    # copy that could disagree with what the dialog shows.
+    # SCH_CHECK_ITEM2 / SCH_CHECK_ITEM3 with no namespace to spell, and the
+    # checkbutton is bound straight to them, so ticking a box IS the assignment -
+    # there is no separate copy that could disagree with what the dialog shows.
     variable mChkModes [list \
         [list grid      "NETs not on Grid, cause connection missing"              SCH_CHECK_ITEM1] \
-        [list globalref "NETs have no global reference, but net name is the same." SCH_CHECK_ITEM2] ]
+        [list globalref "NETs have no global reference, but net name is the same." SCH_CHECK_ITEM2] \
+        [list twopin    "2-pin PARTs with both pins on the same NET"               SCH_CHECK_ITEM3] ]
 
     # 1 = ticked.  Set here so they exist before the dialog is ever opened - the
     # Command Window, the no-Tk fallback and Start all read them whether or not a
@@ -1109,6 +1156,7 @@ namespace eval ::mUtilMenu {
     # to a 0 or a 1 before they are used.
     set ::SCH_CHECK_ITEM1 1
     set ::SCH_CHECK_ITEM2 1
+    set ::SCH_CHECK_ITEM3 1
 
     # BOM Footprint Check dialog state - one .xlsx field with its own Browse...,
     # and Execute / Close underneath.
@@ -1535,7 +1583,7 @@ proc ::mUtilMenu::OutLines { pLines } {
     }
 }
 
-# "mUtil 1.01" - what goes on a banner line.
+# "mUtil 1.05" - what goes on a banner line.
 #
 # One place, so bumping mVersion moves every banner at once and none of them can
 # be left saying an old number.
@@ -1547,7 +1595,7 @@ proc ::mUtilMenu::VerStr { } {
 # The full identification, on request only.  Nothing in normal operation calls
 # this - it is for the Command Window:
 #
-#   puts [::mUtilMenu::About]     ->  mUtil 1.01 - LEO, ASROCK
+#   puts [::mUtilMenu::About]     ->  mUtil 1.05 - LEO, ASROCK
 proc ::mUtilMenu::About { } {
     variable mAuthor
     variable mCompany
@@ -1557,7 +1605,7 @@ proc ::mUtilMenu::About { } {
 # A report's first line: what produced it, which build, and what it is about.
 #
 #   ================================================================
-#   mUtil 1.01  Schematic Check - Design W980_WS.DSN
+#   mUtil 1.05  Schematic Check - Design W980_WS.DSN
 #   ================================================================
 #
 # The version sits at the FRONT of the banner and nowhere else.  Putting it on
@@ -6415,7 +6463,17 @@ proc ::mUtilMenu::CopyResultText { } {
 # selector behind it and passes CloseResultWindow instead, so its Close closes the
 # report and nothing else.  All three routes get the same command whichever it is:
 # having X and Escape mean different things would be a bug, not a feature.
-proc ::mUtilMenu::ShowResultWindow { pTitle pText {pOnClose ""} } {
+#
+# pRedSpans paints pieces of the report red: a list of {line col length} rows,
+# line 1-based and col 0-based - the text widget's own index convention, so a row
+# becomes "tag add $line.$col $line.$col+$length" and nothing is translated.  The
+# CALLER supplies positions rather than strings to search for, because the caller
+# built the text and knows exactly where its words landed; a search here would
+# also hit the same word anywhere else in the report ("R12" as a net name, say).
+# The spans are display only: Copy still takes plain text, and the no-Tk fallback
+# ignores them - capDisplayMessageBox has no colour to offer.  Schematic Check's
+# 2-pin findings are the one user so far (the Part Reference on each line).
+proc ::mUtilMenu::ShowResultWindow { pTitle pText {pOnClose ""} {pRedSpans {}} } {
     variable mResultWin
 
     if { $pOnClose eq "" } {
@@ -6460,6 +6518,21 @@ proc ::mUtilMenu::ShowResultWindow { pTitle pText {pOnClose ""} } {
     grid rowconfigure    $lBody 0 -weight 1
 
     $lBody.txt insert end $pText
+
+    # Each span is painted inside its own catch: a span that names a line the
+    # report does not have (a caller miscount) must lose its colour, not the
+    # whole report.
+    if { [llength $pRedSpans] > 0 } {
+        $lBody.txt tag configure mUtilRed -foreground red
+        foreach lSpan $pRedSpans {
+            catch {
+                $lBody.txt tag add mUtilRed \
+                    "[lindex $lSpan 0].[lindex $lSpan 1]" \
+                    "[lindex $lSpan 0].[expr { [lindex $lSpan 1] + [lindex $lSpan 2] }]"
+            }
+        }
+    }
+
     $lBody.txt mark set insert 1.0
     $lBody.txt configure -state disabled
 
@@ -10342,8 +10415,67 @@ proc ::mUtilMenu::PageNameConflicts { pDict } {
     return [lsort -dictionary -index 0 $lRows]
 }
 
+# SCH_CHECK_ITEM3's test, over the parts section of one page dump: every placed
+# instance with EXACTLY two pins whose two pin records carry the same net label.
+# Both ends of a two-terminal part on one net is a short across the part - the
+# netlist is legal and PCB Editor will route it, so nothing downstream ever
+# complains, but the resistor / capacitor / bead / jumper it happens to does
+# nothing at all.
+#
+# Returns one {ref value net pinA pinB location} row per such part, sorted by
+# reference - ref and net are the finding ("which part, which net"), the rest is
+# for finding it on the page.
+#
+# EXACTLY two pins, not "at least": on a bigger part two pins on one net is
+# normal (power pins, paralleled drivers), and the caller asked about 2-pin
+# parts.  The count is the pin records actually read (element 10), not
+# GetPinCount, so a pin the walk could not read cannot turn a 3-pin part into a
+# "2-pin" one.
+#
+# The labels compared are CollectPinInfo element 3 - the page net label, via
+# NetLabelOf, so an auto-named net reads "N44011769" and a named one "+3.3VSB".
+# Within one page the same label IS the same net (Capture joins same-named wires
+# on a page; distinct page nets never share an auto name), with one exception:
+# "(unnamed)" is NetLabel's placeholder for a net it could not name at all, so
+# two pins both showing it may be on two different scraps of wire.  That pair is
+# skipped rather than reported - a placeholder match is not evidence.
+#
+# A pin on no net ("" label) never matches anything, including another "" - two
+# unwired pins are two NCs, not a short.  A no-connect FLAG is ignored here on
+# purpose: a pin that is flagged NC but wired onto the same net as its partner
+# is still a short, and hiding it behind the flag would hide exactly the kind of
+# accident this check is for.
+proc ::mUtilMenu::TwoPinSameNet { pDict } {
+    set lRows [list]
+
+    foreach lRow [dict get $pDict parts] {
+        set lPinInfo [lindex $lRow 10]
+        if { [llength $lPinInfo] != 2 } {
+            continue
+        }
+
+        set lPinA [lindex $lPinInfo 0]
+        set lPinB [lindex $lPinInfo 1]
+        set lNetA [lindex $lPinA 3]
+        set lNetB [lindex $lPinB 3]
+
+        if { $lNetA eq "" || $lNetA ne $lNetB } {
+            continue
+        }
+        if { $lNetA eq "(unnamed)" } {
+            continue
+        }
+
+        lappend lRows [list [lindex $lRow 0] [lindex $lRow 1] $lNetA \
+                            [::mUtilMenu::PinKey $lPinA] \
+                            [::mUtilMenu::PinKey $lPinB] \
+                            [lindex $lRow 4]]
+    }
+    return [lsort -dictionary -index 0 $lRows]
+}
+
 # Check ONE page.  Returns
-# {schName pageName pairs drawn starred status nets conflicts confDrawn}:
+# {schName pageName pairs drawn starred status nets conflicts confDrawn twopin}:
 #
 #   pairs    how many near misses the grid search found
 #   drawn    how many GRID marker objects went onto the page
@@ -10354,6 +10486,7 @@ proc ::mUtilMenu::PageNameConflicts { pDict } {
 #            knows which nets to look at before opening it
 #   conflicts  PageNameConflicts' rows - the SCH_CHECK_ITEM2 findings
 #   confDrawn  how many pink lines those findings put on the page
+#   twopin   TwoPinSameNet's rows - the SCH_CHECK_ITEM3 findings
 #
 # The two drawn counts are kept apart rather than added up because they are
 # reported under their own checks, and a run with only one check ticked must not
@@ -10370,6 +10503,12 @@ proc ::mUtilMenu::PageNameConflicts { pDict } {
 #              of the cost of a page, not a small saving.  It does NOT rename the
 #              page: the '*' is the grid check's marker for "this page has
 #              geometry to look at", and the report already names the pages.
+#   twopin     the 2-pin short check.  Needs the parts and nothing else, and like
+#              globalref it leaves mPinPosAll alone - the pin NET labels it reads
+#              are collected whatever that flag says, only the pin POSITIONS are
+#              not, and it never looks at a position.  Draws nothing, renames
+#              nothing: the finding is a part reference, and Edit > Find on a
+#              reference beats a marker you have to go looking for.
 #
 # pStar 0 draws the markers but leaves the page NAME alone.  That is what a single
 # page picked in the Project Manager gets, and the reason is what the '*' is for:
@@ -10392,8 +10531,9 @@ proc ::mUtilMenu::CheckOnePage { pSch pPage {pModes {grid}} {pStar 1} } {
     variable mGridMinDis
     variable mChkMark
 
-    set lDoGrid [expr { [lsearch -exact $pModes grid]      != -1 }]
-    set lDoName [expr { [lsearch -exact $pModes globalref] != -1 }]
+    set lDoGrid   [expr { [lsearch -exact $pModes grid]      != -1 }]
+    set lDoName   [expr { [lsearch -exact $pModes globalref] != -1 }]
+    set lDoTwoPin [expr { [lsearch -exact $pModes twopin]    != -1 }]
 
     set lPageName [::mUtilMenu::CStr $pPage GetName]
     set lSchName  ""
@@ -10429,7 +10569,16 @@ proc ::mUtilMenu::CheckOnePage { pSch pPage {pModes {grid}} {pStar 1} } {
     # walk it never asked for.  See mPinPosAll.
     set lWhat [list parts symbols nets buses]
     if { !$lDoGrid } {
-        set lWhat [list nets]
+        # Only what the ticked checks will read: nets for the name check, parts
+        # for the 2-pin check.  The parts walk is most of the cost of a page, so
+        # a name-only run must not pay for it - and a 2-pin-only run must.
+        set lWhat [list]
+        if { $lDoName } {
+            lappend lWhat nets
+        }
+        if { $lDoTwoPin } {
+            lappend lWhat parts
+        }
     }
     set lSavePos $mPinPosAll
     if { $lDoGrid } {
@@ -10441,7 +10590,7 @@ proc ::mUtilMenu::CheckOnePage { pSch pPage {pModes {grid}} {pStar 1} } {
 
     if { $lFailed } {
         ::mUtilMenu::Trace "page dump failed on [::mUtilMenu::OrDash $lPageName] -> $lErr"
-        return [list $lSchName $lPageName 0 0 0 "dump failed" [list] [list] 0]
+        return [list $lSchName $lPageName 0 0 0 "dump failed" [list] [list] 0 [list]]
     }
 
     # SCH_CHECK_ITEM2, off the dump that is already in hand - no second walk, and
@@ -10469,9 +10618,28 @@ proc ::mUtilMenu::CheckOnePage { pSch pPage {pModes {grid}} {pStar 1} } {
         }
     }
 
+    # SCH_CHECK_ITEM3, also off the dump in hand - string work over the part rows,
+    # like the name check, and run before the grid search for the same reason: a
+    # search that falls over must not take these findings down with it.  Nothing
+    # is drawn, so there is nothing here that can fail.
+    set lTwo [list]
+    if { $lDoTwoPin } {
+        set lTwo [::mUtilMenu::TwoPinSameNet $lDict]
+        if { [llength $lTwo] > 0 } {
+            ::mUtilMenu::Out "----------------------------------------------------------------"
+            ::mUtilMenu::Out "  2-pin parts with both pins on the same net:"
+            foreach lTp $lTwo {
+                ::mUtilMenu::Out [format "    %s (%s)   pins %s / %s   net: %s   at %s" \
+                    [lindex $lTp 0] [::mUtilMenu::OrDash [lindex $lTp 1]] \
+                    [lindex $lTp 3] [lindex $lTp 4] [lindex $lTp 2] \
+                    [::mUtilMenu::OrDash [lindex $lTp 5]]]
+            }
+        }
+    }
+
     if { !$lDoGrid } {
         ::mUtilMenu::TimeReport "Schematic Check, one page" $lT
-        return [list $lSchName $lPageName 0 0 0 "" [list] $lConf $lConfDr]
+        return [list $lSchName $lPageName 0 0 0 "" [list] $lConf $lConfDr $lTwo]
     }
 
     # The main event, and it runs on the dump's own rows - see the proc.  Its own
@@ -10483,7 +10651,7 @@ proc ::mUtilMenu::CheckOnePage { pSch pPage {pModes {grid}} {pStar 1} } {
     if { [catch { set lFinds [::mUtilMenu::Search_Missing_connection_onGrid \
                                   $pPage $lDict $mGridMinDis] } lErr2] } {
         ::mUtilMenu::Trace "Search_Missing_connection_onGrid failed -> $lErr2"
-        return [list $lSchName $lPageName 0 0 0 "search failed" [list] $lConf $lConfDr]
+        return [list $lSchName $lPageName 0 0 0 "search failed" [list] $lConf $lConfDr $lTwo]
     }
 
     # Which nets the findings are about.  Element 1 of a finding is always a net
@@ -10543,7 +10711,7 @@ proc ::mUtilMenu::CheckOnePage { pSch pPage {pModes {grid}} {pStar 1} } {
 
     ::mUtilMenu::TimeReport "Schematic Check, one page" $lT
     return [list $lSchName $lPageName [llength $lFinds] $lDrawn $lStarred $lStatus \
-                 $lNets $lConf $lConfDr]
+                 $lNets $lConf $lConfDr $lTwo]
 }
 
 # The net names of one page's findings, as one line for the message box, capped
@@ -10597,8 +10765,9 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
     variable mChkNetListMax
     variable mQuiet
 
-    set lDoGrid [expr { [lsearch -exact $pModes grid]      != -1 }]
-    set lDoName [expr { [lsearch -exact $pModes globalref] != -1 }]
+    set lDoGrid   [expr { [lsearch -exact $pModes grid]      != -1 }]
+    set lDoName   [expr { [lsearch -exact $pModes globalref] != -1 }]
+    set lDoTwoPin [expr { [lsearch -exact $pModes twopin]    != -1 }]
 
     # One page = leave the name alone and say nothing per page; anything wider =
     # star the pages and report progress.  Both fall out of the same test, because
@@ -10612,6 +10781,7 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
     set lTotS  0
     set lTotC  0
     set lTotCD 0
+    set lTotT  0
     set lT0    [clock milliseconds]
 
     # One switch around the whole loop rather than a flag threaded through every
@@ -10635,6 +10805,7 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
             incr lTotS [lindex $lRec 4]
             incr lTotC  [llength [lindex $lRec 7]]
             incr lTotCD [lindex $lRec 8]
+            incr lTotT  [llength [lindex $lRec 9]]
 
             # Progress, through mQuiet - see OutAlways.  The counter is on the
             # line because "PAGE7 has finished" on its own does not say whether
@@ -10753,6 +10924,62 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
         append lTxt "\n"
     }
 
+    # SCH_CHECK_ITEM3 - the 2-pin parts shorting themselves out.  Same two-level
+    # shape and the same two caps as the blocks above: mGridListMax pages,
+    # mChkNetListMax parts under any one of them.  Each line is the part and the
+    # net, which is the whole finding - Edit > Find on the reference is the way
+    # to the spot, so nothing is drawn and no page is renamed.
+    #
+    # lRedSpans marks where every Part Reference lands in the text, as the
+    # {line col length} rows ShowResultWindow paints red.  The positions are
+    # recorded HERE, while the line is appended, because this is the one place
+    # that knows them: the line number is the newlines already in lTxt plus one,
+    # and the reference starts after the six-space indent the format string puts
+    # in front of it.  Red in the report window only - the Command Window has no
+    # colour to give, and Copy still takes plain text.
+    set lRedSpans [list]
+    if { $lDoTwoPin } {
+        append lTxt "2-pin parts with both pins on the same net:\n"
+        set lTShown 0
+        set lTPages 0
+        foreach lRec $lRows {
+            set lTwo [lindex $lRec 9]
+            if { [llength $lTwo] == 0 } {
+                continue
+            }
+            incr lTPages
+            if { $mGridListMax > 0 && $lTShown >= $mGridListMax } {
+                continue
+            }
+            incr lTShown
+
+            append lTxt [format "  %s / %s   -   %d part(s)\n" \
+                             [::mUtilMenu::OrDash [lindex $lRec 0]] \
+                             [::mUtilMenu::OrDash [lindex $lRec 1]] \
+                             [llength $lTwo]]
+
+            set lN 0
+            foreach lTp $lTwo {
+                incr lN
+                if { $mChkNetListMax > 0 && $lN > $mChkNetListMax } {
+                    append lTxt "      ... (+[expr { [llength $lTwo] - $mChkNetListMax }] more)\n"
+                    break
+                }
+                lappend lRedSpans [list [expr { [regexp -all {\n} $lTxt] + 1 }] 6 \
+                                        [string length [lindex $lTp 0]]]
+                append lTxt [format "      %s (%s)   pins %s / %s   net: %s\n" \
+                                 [lindex $lTp 0] [::mUtilMenu::OrDash [lindex $lTp 1]] \
+                                 [lindex $lTp 3] [lindex $lTp 4] [lindex $lTp 2]]
+            }
+        }
+        if { $lTPages == 0 } {
+            append lTxt "  (no 2-pin part has both pins on one net)\n"
+        } elseif { $lTPages > $lTShown } {
+            append lTxt "  ... [expr { $lTPages - $lTShown }] more page(s) not listed\n"
+        }
+        append lTxt "\n"
+    }
+
     append lTxt [format "%d page(s) checked in %d ms:" [llength $lRows] $lMs]
     if { $lDoGrid } {
         append lTxt [format "  %d pair(s), %d object(s) drawn" $lTotP $lTotD]
@@ -10765,6 +10992,9 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
     if { $lDoName } {
         append lTxt [format "  %d net name(s) may conflict, %d object(s) drawn" \
                          $lTotC $lTotCD]
+    }
+    if { $lDoTwoPin } {
+        append lTxt [format "  %d 2-pin part(s) with both pins on one net" $lTotT]
     }
     append lTxt "\n"
     if { $lErr ne "" } {
@@ -10781,6 +11011,12 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
         if { $lTotCD > 0 } {
             append lTxt "pink = every wire of a net whose name was made unique.\n"
         }
+    }
+    if { $lDoTwoPin && $lTotT > 0 } {
+        append lTxt "\nA 2-pin part with both pins on one net is shorted across itself -\n"
+        append lTxt "the netlist is legal, so only this report says so.  Nothing is\n"
+        append lTxt "drawn; Edit > Find the Part Reference (in red above) to get to\n"
+        append lTxt "the spot.\n"
     }
     if { $lTotD > 0 || $lTotCD > 0 } {
         append lTxt "\nFile > Save to keep the markers"
@@ -10810,7 +11046,7 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
     # hiding behind it.  Its Close closes the report only - Schematic Check has no
     # page selector standing behind it.  See ShowResultWindow.
     ::mUtilMenu::ShowResultWindow "Schematic Check - [::mUtilMenu::VerStr]" $lTxt \
-        "::mUtilMenu::CloseResultWindow"
+        "::mUtilMenu::CloseResultWindow" $lRedSpans
     return true
 }
 
@@ -10824,14 +11060,15 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
 # faults, found two different ways, at two very different costs.
 #
 # The boxes are CHECKBOXES, not radio buttons: the faults are not alternatives, a
-# design can have both, and being made to run the tool twice to find that out
-# would be worse than the one extra walk.  Both are ticked by default.
+# design can have all of them, and being made to run the tool twice to find that
+# out would be worse than the one extra walk.  All are ticked by default.
 #
 # Every box is bound straight to its own global - SCH_CHECK_ITEM1 for the grid
-# check, SCH_CHECK_ITEM2 for the global-reference check - so the tick IS the
-# variable.  1 = ticked, 0 = not.  Both directions work: ticking a box sets the
-# global, and setting the global from the Command Window moves the tick on an
-# open dialog.  mChkModes element 2 is what names them.
+# check, SCH_CHECK_ITEM2 for the global-reference check, SCH_CHECK_ITEM3 for the
+# 2-pin short check - so the tick IS the variable.  1 = ticked, 0 = not.  Both
+# directions work: ticking a box sets the global, and setting the global from
+# the Command Window moves the tick on an open dialog.  mChkModes element 2 is
+# what names them.
 #
 #   ChkItemsNormalize              force the two globals to a clean 0 or 1
 #   ChkItemsSelected               the ticked modes, in mChkModes order
@@ -10842,18 +11079,19 @@ proc ::mUtilMenu::RunSchematicCheck { pPairs pWhat {pLoud 1} {pModes {grid}} \
 #   DoSchematicCheckStart          Start: close the dialog, then run the ticks
 #   CloseSchematicCheck            Close / X / Escape: destroy, run nothing
 #
-# Ticking both is ONE pass, not two.  The list of ticked modes goes all the way
-# down to CheckOnePage, so a page is dumped once and asked both questions off the
-# one dump - the schematic net names the name check reads are already in the net
-# rows the grid check's dump produced.  Ticking only the name check dumps just the
-# nets section and skips the pin walk, which is most of the cost of a page.
+# Ticking several is ONE pass, not several.  The list of ticked modes goes all
+# the way down to CheckOnePage, so a page is dumped once and asked every ticked
+# question off the one dump - the schematic net names the name check reads and
+# the pin net labels the 2-pin check reads are already in the rows the grid
+# check's dump produced.  Without the grid check the dump shrinks to what the
+# ticks will read: nets for the name check, parts for the 2-pin check.
 #
 # The dialog is closed BEFORE the checks run, not after: a check ends in a
 # message box, and a Tk toplevel left standing sits in front of it.  Same order
 # DoSchematicCompareExecute uses.
 #-----------------------------------------------------------------------------
 
-# The two globals, forced to a clean 0 or 1.  They are public and writable from
+# The check globals, forced to a clean 0 or 1.  They are public and writable from
 # the Command Window, which is the point of them, so "1", "yes", "" and unset are
 # all things they can be found holding; -onvalue/-offvalue only ever produce 0/1
 # once a box has been clicked, and before that nothing has.
@@ -10880,7 +11118,7 @@ proc ::mUtilMenu::ChkItemsNormalize { } {
 }
 
 # Which checks are ticked, as mChkModes values in the order the dialog shows
-# them, so a run is always grid-then-globalref no matter which box was clicked
+# them, so a run is always in mChkModes order no matter which box was clicked
 # first.
 proc ::mUtilMenu::ChkItemsSelected { } {
     variable mChkModes
@@ -10940,7 +11178,7 @@ proc ::mUtilMenu::RunSchematicCheckSelected { } {
 
     ::mUtilMenu::Trace "Schematic Check - running [llength $lModes] check(s): $lModes"
     if { [llength $lModes] == 0 } {
-        ::mUtilMenu::Out "Schematic Check - no check is ticked (SCH_CHECK_ITEM1 and SCH_CHECK_ITEM2 are both 0)"
+        ::mUtilMenu::Out "Schematic Check - no check is ticked (SCH_CHECK_ITEM1, SCH_CHECK_ITEM2 and SCH_CHECK_ITEM3 are all 0)"
         return true
     }
 
@@ -10978,7 +11216,7 @@ proc ::mUtilMenu::DoSchematicCheck { pVia } {
     # them and says so in the Command Window - the same fallback shape
     # ShowResultWindow takes when it cannot build its window.
     if { [catch { package require Tk } lErr] } {
-        ::mUtilMenu::Out "mUtil: Tk is not available ($lErr) - running Schematic Check from SCH_CHECK_ITEM1=$::SCH_CHECK_ITEM1 SCH_CHECK_ITEM2=$::SCH_CHECK_ITEM2 without the dialog"
+        ::mUtilMenu::Out "mUtil: Tk is not available ($lErr) - running Schematic Check from SCH_CHECK_ITEM1=$::SCH_CHECK_ITEM1 SCH_CHECK_ITEM2=$::SCH_CHECK_ITEM2 SCH_CHECK_ITEM3=$::SCH_CHECK_ITEM3 without the dialog"
         return [::mUtilMenu::RunSchematicCheckSelected]
     }
 

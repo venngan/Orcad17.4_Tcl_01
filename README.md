@@ -8,19 +8,20 @@
 | # | 選單項目 | 做什麼 | 怎麼指定範圍 | 結果在哪 |
 |---|---|---|---|---|
 | 1 | **Schematic Compare** | 比對新舊兩份 .DSN，差異**直接畫在圖頁上** | 對話框選兩個 .DSN，再勾要比的頁：一頁、幾頁、或全部 | 圖頁標記 + 文字視窗 |
-| 2 | **Schematic Check** | 單一設計的畫法問題：NET 沒對齊格點、同名 NET 沒 global 參照 | Project Manager 選頁／schematic／.DSN／.OPJ | 圖頁標記 + 文字視窗 |
+| 2 | **Schematic Check** | 單一設計的畫法問題：NET 沒對齊格點、同名 NET 沒 global 參照、2-pin 元件兩腳同 NET 短路 | Project Manager 選頁／schematic／.DSN／.OPJ | 圖頁標記 + 文字視窗 |
 | 3 | **BOM Footprint Check** | 拿 BOM (.xlsx) 反查設計：位號有沒有、包裝尺寸對不對 | Project Manager 選 schematic／.DSN／.OPJ | 文字視窗 |
 | 4 | **BOM Consistency Check** | BOM 與設計**雙向對帳**：BOM 點的料有沒有上板、設計上板的料有沒有進 BOM | Project Manager 選 schematic／.DSN | 文字視窗 |
 | 5 | **Close Page** | 關掉所有開著的圖頁，**留住 Project Manager** | 不用選 | — |
 
 文字視窗都是唯讀但可選取複製的（不是訊息方塊），報告可以直接貼進 mail。
 
-| 版本 | 1.04 |
+| 版本 | 1.05 |
 |---|---|
 | 檔案 | `capAutoLoad/mUtilMenu.tcl`（單檔，無其他相依） |
-| 環境 | OrCAD Capture 17.4，需要 Tcl/Tk |
+| 環境 | OrCAD Capture **17.2 以上**（程式碼用到 17.2+ 內建的 Tcl 8.6），需要 Tcl/Tk。**16.6 不支援**：16.6 內建 Tcl 8.4，載入時版本守門會在 Command Window 印 `mUtil: not loaded - needs the Tcl 8.6 of Capture 17.2 or newer...` 然後安靜退出，不影響其他 capAutoLoad 腳本 |
 | 作者 | LEO, ASROCK |
-| 本版新增 | 新選單項目 **BOM Consistency Check** —— 拿 `Optional` 欄位跟 BOM 雙向對帳，兩條規則一邊一個方向（[說明](#4-bom-consistency-check--bom-與設計雙向對帳)）。比的是 **Reference Designator**（`ORN1`）而不是 Part Reference（`ORN1A`），所以多 part 封裝的各個 section 併成一筆，不會整頁都報成 BOM 沒有 |
+| 本版新增 | Schematic Check 新增**項目 3：2-pin 元件兩腳同 NET 短路檢查**（[說明](#2-schematic-check--檢查單一設計)），報告視窗中 Part Reference 以紅色顯示；加入 Tcl 版本守門，在 OrCAD 16.6 上從「不明原因載入失敗」變成一行清楚的訊息 |
+| 版本沿革 | 1.00 → 1.05 每版的新增與修正整理在 [`revision_guide.pdf`](revision_guide.pdf) |
 
 > [!WARNING]
 > **這不是 Cadence 原廠檔案。** 安裝 Capture hotfix 會把 `capAutoLoad` 底下它不認得的檔案刪掉，`mUtilMenu.tcl` 也在內。請在 Cadence 安裝目錄以外另存一份，升版後放回去。
@@ -40,7 +41,7 @@
 `capAutoLoad` 底下的 `.tcl` 會在 Capture 啟動時自動載入。啟動後 Command Window 會出現：
 
 ```
-mUtil 1.04 loaded
+mUtil 1.05 loaded
 ```
 
 選單會出現在兩個地方（內容相同，用哪個都可以）：
@@ -186,15 +187,25 @@ rule 5 走的是 Parts 而不是 netlist：一條 net 掉光最後一支腳之�
 |---|---|---|
 | **項目 1** | NET 沒對齊格點造成漏接 —— 兩個端點靠得很近卻沒真正接上，畫面看起來接了、網表其實是分開的 | 粉紅／灰線標出兩點 + 藍框。整份設計跑完後有問題的頁名加 `*` |
 | **項目 2** | NET 沒有 global 參照但名稱相同 —— 同名畫在不同頁卻沒有 Off-Page/Power 連起來，Capture 會自動改名（`+3.3VSB` → `+3.3VSB_9631`），那就是證據 | 該 net 每條線畫粉紅線。**不改頁名** |
+| **項目 3**（1.05 新增） | 2-pin 元件兩腳接到**同一條 NET** —— 電阻／電容／bead／jumper 自己把自己短路。網表是合法的，PCB Editor 照樣走線，所以只有這裡會講 | **純報告**：列出 Part Reference、Value、兩支腳與 NET 名，報告視窗裡 **Part Reference 顯示紅色**。不畫記號、不改頁名，用 Edit > Find 位號最快 |
 
-兩個項目都勾選時是**掃一次**，不是兩次。報告輸出在唯讀文字視窗（不是訊息方塊），可以直接選取複製。
+多個項目同時勾選時是**掃一次**，不是多次。報告輸出在唯讀文字視窗（不是訊息方塊），可以直接選取複製。
 
-兩個核取方塊各自對應一個全域變數，可在 Command Window 讀寫：
+每個核取方塊各自對應一個全域變數，可在 Command Window 讀寫：
 
 ```tcl
 set ::SCH_CHECK_ITEM1 1    ;# 1 = 勾選
 set ::SCH_CHECK_ITEM2 0
+set ::SCH_CHECK_ITEM3 1    ;# 2-pin 短路檢查
 ```
+
+項目 3 的判斷規則：
+
+- 只看**恰好 2 支腳**的放置元件 —— 多腳元件兩腳同 net（電源腳、並聯驅動）是正常畫法，不報。
+- 兩腳都有接線且 net 名相同才算。兩腳都沒接線是兩個 NC，不是短路，不報。
+- 腳上掛了 NC 旗標但實際接上同一條 net，**照報** —— 旗標蓋不掉短路。
+- 單頁報告每行附元件座標；整份設計跑完的總表列到頁為止，開頁後用位號找。
+- 報告視窗裡每行的 **Part Reference 塗紅色**，一眼掃到位號。紅色只在報告視窗：Command Window 沒有顏色 API，Copy 複製出去的也是純文字。
 
 ---
 
@@ -662,5 +673,6 @@ Command Window 裡的診斷指令：
 
 | 檔案 | 內容 |
 |---|---|
+| [`revision_guide.pdf`](revision_guide.pdf) | 版本沿革 1.00 → 1.05：每一版新增了什麼功能、修了什麼，一版一節附日期 |
 | [`Develope.md`](Develope.md) | 開發紀錄：每項功能的需求、前置調查、設計決定、驗證方式與已知限制 |
 | [`mUtilMenu-tree.md`](mUtilMenu-tree.md) | proc 結構樹與呼叫關係，找「我要改某個行為該動哪裡」用 |
